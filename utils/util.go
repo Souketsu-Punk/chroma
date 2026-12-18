@@ -10,29 +10,28 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-func MakeDir(dirName string) {
-	err := os.MkdirAll(dirName, os.ModePerm)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: could not create a dir: %s", err)
+func MakeDir(dirName string) error {
+	if err := os.MkdirAll(dirName, os.ModePerm); err != nil {
+		return fmt.Errorf("could not create dir %q: %w", dirName, err)
 	}
+	return nil
 }
 
-func WriteFile(filename string, data string) {
+func WriteFile(filename string, data string) error {
 	file, err := os.Create(filename)
 	if err != nil {
-		PrintError("Error: could not create file")
+		return fmt.Errorf("could not create file %q: %w", filename, err)
 	}
 	defer file.Close()
-	writer := bufio.NewWriter(file)
-	_, err = writer.WriteString(data)
-	if err != nil {
-		PrintError("Error: could not write to file")
-	}
-	err = writer.Flush()
 
-	if err != nil {
-		PrintError("could not flush buffer")
+	writer := bufio.NewWriter(file)
+	if _, err := writer.WriteString(data); err != nil {
+		return fmt.Errorf("could not write to file %q: %w", filename, err)
 	}
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("could not flush file %q: %w", filename, err)
+	}
+	return nil
 }
 
 func PrintSuccess(msg string) {
@@ -66,7 +65,11 @@ func ExtractCodeBlocks(md string) []string {
 		if len(match) > 1 {
 			content := strings.TrimSpace(match[1])
 			if idx := strings.Index(content, "\n"); idx != -1 {
-				content = strings.TrimSpace(content[idx:])
+				// Drop an optional language tag on the opening fence line.
+				firstLine := strings.TrimSpace(content[:idx])
+				if firstLine != "" && !strings.ContainsAny(firstLine, " \t{}();") {
+					content = strings.TrimSpace(content[idx:])
+				}
 			}
 			results = append(results, content)
 		}

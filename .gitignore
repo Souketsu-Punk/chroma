@@ -1,2 +1,7 @@
 .env
 /build/
+config.json
+docs/
+*.exe
+chroma
+.DS_Store

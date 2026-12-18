@@ -6,15 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strings"
 
 	"github.com/chachacollins/chroma/utils"
-	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/lipgloss"
 )
 
 const (
-	// Default prompt for generating markdown documentation
+	// Default prompt for generating starlight documentation
 	default_star = ` You are one of the greatest programmers to ever live, you will receive code and your job would be to generate markdown documentation elaborating what the code does in detail explaining every single part of it including types and functions and provide examples of how to use the code. Return ONLY the raw markdown content without any wrapper blocks or formatting. Start directly with the frontmatter (---). Do not include any backticks blocks around the entire response."`
 
 	// Default prompt for generating markdown documentation
@@ -33,83 +31,139 @@ type Config struct {
 	StarPrompt     string `json:"star_prompt"` // Prompt for generating star documentation
 }
 
-// new creates a new Config instance
-func new() *Config {
-	return &Config{}
-}
-
 // Init initializes the configuration settings
-func Init() {
-	// Render text input for API key
-	value := renderTextInput("Enter your mistral ai api key ")
-	config := new()
-	config.Apikey = value
-	config.MarkdownPrompt = default_markdown
-	config.InlinePrompt = default_inline
-	config.StarPrompt = default_star
-
-	// Marshal the config to JSON
-	payLoad, err := json.Marshal(config)
+func Init() error {
+	value, err := prompt("Enter your Mistral AI API key: ")
 	if err != nil {
-		fmt.Println("Could not Marshal json")
-		os.Exit(1)
+		return err
+	}
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fmt.Errorf("API key cannot be empty")
 	}
 
-	// Determine the runtime OS and set the config path accordingly
-	runTime := runtime.GOOS
-	switch runTime {
-	case "windows":
-		appdata := os.Getenv("APPDATA")
-		if appdata == "" {
-			fmt.Fprint(os.Stderr, "Error: could not find appdata path")
-			os.Exit(1)
-		}
-		configPath := filepath.Join(appdata, "chroma", "config.json")
-		utils.WriteFile(configPath, string(payLoad))
-	case "linux":
-		configDir := filepath.Join(os.Getenv("HOME"), "chroma")
-		utils.MakeDir(configDir)
-		utils.WriteFile(configDir+"/config.json", string(payLoad))
+	config := Config{
+		Apikey:         value,
+		MarkdownPrompt: default_markdown,
+		InlinePrompt:   default_inline,
+		StarPrompt:     default_star,
 	}
+
+	payLoad, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return fmt.Errorf("could not marshal config: %w", err)
+	}
+
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("could not create config directory: %w", err)
+	}
+	if err := os.WriteFile(path, append(payLoad, '\n'), 0o600); err != nil {
+		return fmt.Errorf("could not write config file: %w", err)
+	}
+
+	utils.PrintSuccess("Config saved to " + path)
+	return nil
 }
 
 // Load loads the configuration settings from the file
-func Load() Config {
-	configDir := filepath.Join(os.Getenv("HOME"), "chroma")
+func Load() (Config, error) {
 	var config Config
 
-	file, err := os.Open(configDir + "/config.json")
+	if key := strings.TrimSpace(os.Getenv("MISTRAL_API_KEY")); key != "" {
+		// Allow env-only usage; prompts still come from defaults unless config exists.
+		config = defaultConfig()
+		config.Apikey = key
+		if path, err := configPath(); err == nil {
+			if fileConfig, err := loadFromPath(path); err == nil {
+				if strings.TrimSpace(fileConfig.MarkdownPrompt) != "" {
+					config.MarkdownPrompt = fileConfig.MarkdownPrompt
+				}
+				if strings.TrimSpace(fileConfig.InlinePrompt) != "" {
+					config.InlinePrompt = fileConfig.InlinePrompt
+				}
+				if strings.TrimSpace(fileConfig.StarPrompt) != "" {
+					config.StarPrompt = fileConfig.StarPrompt
+				}
+			}
+		}
+		return config, nil
+	}
+
+	path, err := configPath()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not open file: %s", err)
-		os.Exit(1)
+		return config, err
+	}
+	config, err = loadFromPath(path)
+	if err != nil {
+		return config, fmt.Errorf("could not load config from %s: %w (set MISTRAL_API_KEY or run `chroma init`)", path, err)
+	}
+	applyDefaults(&config)
+	return config, nil
+}
+
+func defaultConfig() Config {
+	return Config{
+		MarkdownPrompt: default_markdown,
+		InlinePrompt:   default_inline,
+		StarPrompt:     default_star,
+	}
+}
+
+func applyDefaults(config *Config) {
+	defaults := defaultConfig()
+	if strings.TrimSpace(config.MarkdownPrompt) == "" {
+		config.MarkdownPrompt = defaults.MarkdownPrompt
+	}
+	if strings.TrimSpace(config.InlinePrompt) == "" {
+		config.InlinePrompt = defaults.InlinePrompt
+	}
+	if strings.TrimSpace(config.StarPrompt) == "" {
+		config.StarPrompt = defaults.StarPrompt
+	}
+}
+
+func loadFromPath(path string) (Config, error) {
+	var config Config
+	file, err := os.Open(path)
+	if err != nil {
+		return config, err
 	}
 	defer file.Close()
 
-	reader := bufio.NewReader(file)
-	err = json.NewDecoder(reader).Decode(&config)
-	if err != nil {
-		fmt.Println("could not decode json")
-		os.Exit(1)
+	if err := json.NewDecoder(bufio.NewReader(file)).Decode(&config); err != nil {
+		return config, fmt.Errorf("could not decode config JSON: %w", err)
 	}
-	return config
+	return config, nil
 }
 
-// renderTextInput renders a text input prompt
-func renderTextInput(prompt string) string {
-	input := textinput.New()
-	input.Placeholder = "Type here..."
-	input.Focus()
-	input.PlaceholderStyle.Italic(true)
-	input.PromptStyle.Border(lipgloss.NormalBorder())
-
-	style := lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
-	fmt.Println(style.Render(prompt))
-	fmt.Print(style.Render(">> "))
-
-	scanner := bufio.NewScanner(os.Stdin)
-	if scanner.Scan() {
-		input.SetValue(scanner.Text())
+func configPath() (string, error) {
+	if custom := strings.TrimSpace(os.Getenv("CHROMA_CONFIG")); custom != "" {
+		return custom, nil
 	}
 
-	return input.Value()
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" && os.PathSeparator == '\\' {
+		return filepath.Join(appData, "chroma", "config.json"), nil
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("could not determine home directory: %w", err)
+	}
+	return filepath.Join(home, "chroma", "config.json"), nil
+}
+
+func prompt(label string) (string, error) {
+	fmt.Print(label)
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return "", fmt.Errorf("could not read input: %w", err)
+		}
+		return "", fmt.Errorf("no input provided")
+	}
+	return scanner.Text(), nil
 }

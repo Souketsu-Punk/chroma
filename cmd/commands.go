@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/chachacollins/chroma/cfg"
@@ -35,18 +36,25 @@ Example:
 `,
 	Run: func(cmd *cobra.Command, args []string) {
 		if len(args) < 2 {
-			utils.PrintError("Error: please provide  [input-file] [output-file]")
+			utils.PrintError("Error: please provide [input-file] [output-file]")
 			os.Exit(1)
 		}
 		fileName := args[0]
 		writeFilePath := args[1]
-		split := strings.Split(writeFilePath, ".")
-		if split[1] != "md" {
-			utils.PrintError("Error: please provide a filename with a markdown extension")
+		ext := strings.ToLower(filepath.Ext(writeFilePath))
+		if ext != ".md" && ext != ".markdown" {
+			utils.PrintError("Error: output file must have a .md or .markdown extension")
 			os.Exit(1)
 		}
-		file := readFile(fileName)
-		generateMd(writeFilePath, file)
+		file, err := readFile(fileName)
+		if err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
+		if err := generateMd(writeFilePath, file); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
 	},
 }
 
@@ -65,12 +73,19 @@ Example:
 `,
 	Run: func(cmd *cobra.Command, args []string) {
 		if len(args) == 0 {
-			utils.PrintError("Error: please provide a <code path> ")
+			utils.PrintError("Error: please provide a <code path>")
 			os.Exit(1)
 		}
 		fileName := args[0]
-		file := readFile(fileName)
-		inlineComm(fileName, file)
+		file, err := readFile(fileName)
+		if err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
+		if err := inlineComm(fileName, file); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
 	},
 }
 
@@ -94,13 +109,23 @@ Example:
 `,
 	Run: func(cmd *cobra.Command, args []string) {
 		if len(args) < 1 {
-			utils.PrintError("Error: please provide a <code path> or serve command ")
+			utils.PrintError("Error: please provide a <code path>")
 			os.Exit(1)
 		}
 		fileName := args[0]
-		file := readFile(fileName)
-		getDocs()
-		starLight(fileName, file)
+		file, err := readFile(fileName)
+		if err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
+		if err := getDocs(); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
+		if err := starLight(fileName, file); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
 	},
 }
 
@@ -121,7 +146,10 @@ Example:
 The command will prompt you for your API key and handle the secure storage of your credentials.
 This is required before using other documentation generation commands.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		cfg.Init()
+		if err := cfg.Init(); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
 	},
 }
 
@@ -139,7 +167,10 @@ The server defaults to port 4321 if not specified.
 
 Note: Ensure you have generated your documentation using the 'star' command before serving.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		serveDocs()
+		if err := serveDocs(); err != nil {
+			utils.PrintError("Error: " + err.Error())
+			os.Exit(1)
+		}
 	},
 }
 
@@ -148,7 +179,7 @@ func init() {
 	rootCmd.AddCommand(inlineCmd)
 	rootCmd.AddCommand(starCmd)
 	rootCmd.AddCommand(initCmd)
-	starCmd.AddCommand(serveCmd)
+	rootCmd.AddCommand(serveCmd)
 }
 
 func Execute() {

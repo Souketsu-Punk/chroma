@@ -2,12 +2,16 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/chachacollins/chroma/cfg"
 	"github.com/chachacollins/chroma/utils"
@@ -27,261 +31,264 @@ type ChatRequest struct {
 	MaxTokens   int       `json:"max_tokens,omitempty"`
 }
 
-func readFile(fileName string) []byte {
+type chatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+func readFile(fileName string) ([]byte, error) {
 	file, err := os.ReadFile(fileName)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not read file")
+		return nil, fmt.Errorf("could not read file %q: %w", fileName, err)
 	}
-	return file
+	if len(file) == 0 {
+		return nil, fmt.Errorf("input file %q is empty", fileName)
+	}
+	return file, nil
 }
 
-func generateMd(writeFilePath string, file []byte) {
-	utils.PrintLog("Generating markdown...")
-	generateMdPayload := ChatRequest{
+func getAPIKey() (string, error) {
+	if key := strings.TrimSpace(os.Getenv("MISTRAL_API_KEY")); key != "" {
+		return key, nil
+	}
+	config, err := cfg.Load()
+	if err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(config.Apikey)
+	if key == "" || key == "YOUR_MISTRAL_API_KEY" {
+		return "", fmt.Errorf("missing Mistral API key: set MISTRAL_API_KEY or run `chroma init`")
+	}
+	return key, nil
+}
+
+func callMistral(systemPrompt, userContent string, maxTokens int) (string, error) {
+	apiKey, err := getAPIKey()
+	if err != nil {
+		return "", err
+	}
+
+	payload := ChatRequest{
 		Model: "codestral-latest",
 		Messages: []Message{
-			{
-				Role:    "user",
-				Content: string(file),
-			},
-			{
-				Role:    "system",
-				Content: cfg.Load().MarkdownPrompt,
-			},
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userContent},
 		},
 		Temperature: 0.5,
-		MaxTokens:   100000,
+		MaxTokens:   maxTokens,
 	}
 
-	payloadBytes, err := json.Marshal(generateMdPayload)
+	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: marshaling generateMd: %s", err)
+		return "", fmt.Errorf("marshaling request: %w", err)
 	}
 
-	req, err := http.NewRequest("POST", API_URL, bytes.NewBuffer(payloadBytes))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "POST", API_URL, bytes.NewBuffer(payloadBytes))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: creating generateMd: %s\n", err)
+		return "", fmt.Errorf("creating request: %w", err)
 	}
-
-	req.Header.Set("Authorization", "Bearer "+cfg.Load().Apikey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{}
+	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: making generateMd: %s\n", err)
+		return "", fmt.Errorf("making request: %w", err)
 	}
 	defer resp.Body.Close()
 
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("reading response: %w", err)
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "unexpected status code: %d\n", resp.StatusCode)
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 500 {
+			msg = msg[:500] + "..."
+		}
+		return "", fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, msg)
 	}
 
-	var response struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+	var response chatResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		return "", fmt.Errorf("decoding response: %w", err)
+	}
+	if response.Error != nil && response.Error.Message != "" {
+		return "", fmt.Errorf("API error: %s", response.Error.Message)
+	}
+	if len(response.Choices) == 0 || strings.TrimSpace(response.Choices[0].Message.Content) == "" {
+		return "", fmt.Errorf("API returned no content")
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: decoding response: %s\n", err)
+	return response.Choices[0].Message.Content, nil
+}
+
+func generateMd(writeFilePath string, file []byte) error {
+	utils.PrintLog("Generating markdown...")
+	config, err := cfg.Load()
+	if err != nil {
+		return err
 	}
 
-	if len(response.Choices) > 0 {
-		utils.WriteFile(writeFilePath, response.Choices[0].Message.Content)
+	content, err := callMistral(config.MarkdownPrompt, string(file), 8192)
+	if err != nil {
+		return err
+	}
+
+	if err := utils.WriteFile(writeFilePath, content); err != nil {
+		return err
 	}
 	utils.PrintSuccess("Generated markdown")
+	return nil
 }
 
-func inlineComm(writeFilePath string, file []byte) {
+func inlineComm(writeFilePath string, file []byte) error {
 	utils.PrintLog("Generating inline documentation...")
-	inlineCommPayload := ChatRequest{
-		Model: "codestral-latest",
-		Messages: []Message{
-			{
-				Role:    "user",
-				Content: string(file),
-			},
-			{
-				Role:    "system",
-				Content: cfg.Load().InlinePrompt,
-			},
-		},
-		Temperature: 0.5,
-		MaxTokens:   100000,
-	}
-
-	payloadBytes, err := json.Marshal(inlineCommPayload)
+	config, err := cfg.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: marshaling inlineComm: %s\n", err)
+		return err
 	}
 
-	req, err := http.NewRequest("POST", API_URL, bytes.NewBuffer(payloadBytes))
+	content, err := callMistral(config.InlinePrompt, string(file), 8192)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: creating inlineComm: %s\n", err)
+		return err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+cfg.Load().Apikey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: making inlineComm: %s\n", err)
+	blocks := utils.ExtractCodeBlocks(content)
+	output := content
+	if len(blocks) > 0 && strings.TrimSpace(blocks[0]) != "" {
+		output = blocks[0]
 	}
-	defer resp.Body.Close()
+	output = strings.TrimSpace(output) + "\n"
 
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "unexpected status code: %d", resp.StatusCode)
-	}
-
-	var response struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: decoding response: %s\n", err)
-	}
-
-	if len(response.Choices) > 0 {
-		content := utils.ExtractCodeBlocks(response.Choices[0].Message.Content)
-		utils.WriteFile(writeFilePath, content[0])
+	if err := utils.WriteFile(writeFilePath, output); err != nil {
+		return err
 	}
 	utils.PrintSuccess("Generated inline documentation")
-
+	return nil
 }
 
-func starLight(writeFilePath string, file []byte) {
+func starLight(writeFilePath string, file []byte) error {
 	utils.PrintLog("Generating starlight documentation...")
-	starLightPayload := ChatRequest{
-		Model: "codestral-latest",
-		Messages: []Message{
-			{
-				Role:    "user",
-				Content: string(file),
-			},
-			{
-				Role:    "system",
-				Content: cfg.Load().StarPrompt,
-			},
-		},
-		Temperature: 0.5,
-		MaxTokens:   10000,
-	}
-
-	payloadBytes, err := json.Marshal(starLightPayload)
+	config, err := cfg.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: marshaling starLight: %s\n", err)
+		return err
 	}
 
-	req, err := http.NewRequest("POST", API_URL, bytes.NewBuffer(payloadBytes))
+	content, err := callMistral(config.StarPrompt, string(file), 8192)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: creating starLight: %s\n", err)
+		return err
 	}
 
-	req.Header.Set("Authorization", "Bearer "+cfg.Load().Apikey)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: making starLight: %s\n", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "unexpected status code: %d", resp.StatusCode)
-	}
-
-	var response struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&response); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: decoding response: %s\n", err)
-	}
 	fileNew := filepath.Base(writeFilePath)
-	filePath := "./docs/src/content/docs/reference/" + fileNew + ".md"
+	filePath := filepath.Join("docs", "src", "content", "docs", "reference", fileNew+".md")
 
-	if len(response.Choices) > 0 {
-		utils.WriteFile(filePath, response.Choices[0].Message.Content)
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+		return fmt.Errorf("creating docs directory: %w", err)
+	}
+	if err := utils.WriteFile(filePath, content); err != nil {
+		return err
 	}
 	utils.PrintSuccess("Generated starlight docs")
+	return nil
 }
 
-func getDocs() {
+func getDocs() error {
 	utils.PrintLog("Fetching docs...")
-	_, errr := os.ReadDir("./docs")
-	if errr != nil {
-		cmd := exec.Command("git", "clone", "--depth=1", "https://github.com/chachacollins/chromatemplate.git", "docs")
-		_, err := cmd.Output()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: could not run command: %s\n", err)
-		}
-		cmd = exec.Command("rm", "-rf", ".git")
-		cmd.Dir = "./docs"
-		_, err = cmd.Output()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: could not run command: %s\n", err)
-		}
-		utils.PrintSuccess("Finished getting docs")
-		installDocs()
+	_, err := os.Stat(filepath.Join("docs", "package.json"))
+	if err == nil {
+		return nil
 	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("checking docs directory: %w", err)
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		return fmt.Errorf("git is required to fetch docs template: %w", err)
+	}
+
+	cmd := exec.Command("git", "clone", "--depth=1", "https://github.com/chachacollins/chromatemplate.git", "docs")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("cloning docs template: %w", err)
+	}
+
+	if err := os.RemoveAll(filepath.Join("docs", ".git")); err != nil {
+		return fmt.Errorf("removing docs template .git directory: %w", err)
+	}
+
+	utils.PrintSuccess("Finished getting docs")
+	return installDocs()
 }
 
-func installDocs() {
-	utils.PrintLog("installing docs...")
+func installDocs() error {
+	utils.PrintLog("Installing docs dependencies...")
+	if _, err := exec.LookPath("npm"); err != nil {
+		return fmt.Errorf("npm is required to install docs dependencies: %w", err)
+	}
 	cmd := exec.Command("npm", "i")
-	cmd.Dir = "./docs"
-	_, err := cmd.Output()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: could not run command: %s", err)
+	cmd.Dir = "docs"
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("installing docs dependencies: %w", err)
 	}
 	utils.PrintSuccess("Installed docs successfully")
+	return nil
 }
 
-func serveDocs() {
-	_, err := os.ReadDir("docs")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: could not find docs directory: %s\n", err)
-		os.Exit(1)
+func serveDocs() error {
+	if _, err := os.Stat("docs"); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("docs directory not found; run `chroma star <source-file>` first")
+		}
+		return fmt.Errorf("checking docs directory: %w", err)
 	}
-	buildDocs()
-	runPreviewDocs()
+	if err := buildDocs(); err != nil {
+		return err
+	}
+	return runPreviewDocs()
 }
-func buildDocs() {
+
+func buildDocs() error {
 	utils.PrintLog("Building the docs...")
+	if _, err := exec.LookPath("npm"); err != nil {
+		return fmt.Errorf("npm is required to build docs: %w", err)
+	}
 	cmd := exec.Command("npm", "run", "build")
 	cmd.Dir = "docs"
-	_, err := cmd.Output()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: could not run command: %s\n", err)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("building docs: %w", err)
 	}
 	utils.PrintSuccess("Finished building docs")
-
+	return nil
 }
 
-func runPreviewDocs() {
+func runPreviewDocs() error {
+	if _, err := exec.LookPath("npm"); err != nil {
+		return fmt.Errorf("npm is required to serve docs: %w", err)
+	}
 	cmd := exec.Command("npm", "run", "preview")
 	cmd.Dir = "docs"
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: could not start command: %s\n", err)
-		return
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	utils.PrintLog("Running the docs server at http://localhost:4321")
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("running docs preview: %w", err)
 	}
-
-	utils.PrintLog("running the server at localhost:4321")
-
-	if err := cmd.Wait(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: command exited with error: %s\n", err)
-	}
+	return nil
 }

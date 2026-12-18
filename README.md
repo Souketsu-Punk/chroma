@@ -70,11 +70,27 @@ chroma init
 ```
 This will guide you through setting up API credentials required for AI-powered documentation generation.
 
+You can also provide the key via environment variable (recommended for CI/local safety):
+
+```sh
+export MISTRAL_API_KEY="your_api_key"
+```
+
+Optional: set `CHROMA_CONFIG` to use a custom config file path.
+
+**Config locations:**
+- Linux: `~/chroma/config.json`
+- Windows: `%APPDATA%\chroma\config.json`
+
+**Security note:** never commit your API key. `config.json` is ignored by git in this repo; use `config.example.json` as a template.
+
 ### 5. Serve Documentation Locally
 ```sh
 chroma serve
 ```
 This will launch a local server (default port `4321`) for previewing your documentation site.
+
+> Note: run `chroma star <source-file>` first to generate the docs site. `npm` (and `git` for first-time template fetch) must be installed.
 
 ## Dependencies
 - **Go** (1.20+)
